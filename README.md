@@ -110,9 +110,33 @@ You can modify the hardware behavior and personality in `config.json`. The `agen
     "voice_model": "piper/en_GB-semaine-medium.onnx",
     "chat_memory": true,
     "camera_rotation": 0,
-    "system_prompt_extras": "You are a helpful robot assistant. Keep responses short and cute."
+    "system_prompt_extras": "You are a helpful robot assistant. Keep responses short and cute.",
+    "skills_enabled": true
 }
 ```
+
+---
+
+## 🧩 Skills (trigger words)
+
+Skills give the bot focused guidance for specific situations. Each skill is a Markdown file in `skills/`:
+
+```
+---
+name: anxiety
+triggers: anxious, panicky, leaving the house, worried about
+priority: 5
+---
+Instructions for the bot when this skill is active, plus an example exchange.
+```
+
+* **Triggers** are comma-separated words or phrases. Matching ignores case and punctuation and only matches whole words, so `test` matches "my test" but not "contest". Write triggers without apostrophes (`cant`, not `can't`).
+* **Priority** decides which skill wins when several match. Higher wins.
+* When a trigger matches, the skill's body is sent to the model as an extra system message on every turn. The skill **stays active** for follow-up replies until a different skill matches, the conversation ends, or you say "forget everything". Skill text is never saved to `memory.json`.
+* The screen and console show `Skill: <name>` when one is active.
+* Keep each body short. The default model is small and works best with a few clear instructions and one example.
+* The safety check (Childline / 999) always runs first and cannot be overridden by a skill.
+* Add a new skill by dropping a new `.md` file in `skills/` and restarting. Set `"skills_enabled": false` in `config.json` to turn skills off.
 
 ---
 

@@ -72,6 +72,7 @@ DEFAULT_CONFIG = {
     "chat_memory": True,
     "camera_rotation": 0,
     "system_prompt_extras": "",
+    "skills_enabled": True,
     "input_device": None,
     "input_sample_rate": None
 }
@@ -97,6 +98,61 @@ def load_config():
     return config
 
 CURRENT_CONFIG = load_config()
+
+# --- SKILLS ---
+# Each skills/<name>.md file has front matter (name, triggers, priority) and a body of
+# focused instructions. When a trigger phrase appears in what the user says, the body is
+# injected as a system message so the small model gets guidance for that exact situation.
+SKILLS_DIR = "skills"
+
+def _normalise(text):
+    t = re.sub(r"[^a-z\s]", " ", text.lower().replace("'", "").replace("’", ""))
+    return re.sub(r"\s+", " ", t).strip()
+
+def load_skills(directory=SKILLS_DIR):
+    skills = []
+    if not os.path.isdir(directory):
+        return skills
+    for fname in sorted(os.listdir(directory)):
+        if not fname.endswith(".md"):
+            continue
+        path = os.path.join(directory, fname)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = f.read()
+            parts = raw.split("---", 2)
+            if len(parts) < 3 or parts[0].strip():
+                raise ValueError("missing '---' front matter")
+            meta = {}
+            for line in parts[1].strip().splitlines():
+                if ":" in line:
+                    key, val = line.split(":", 1)
+                    meta[key.strip().lower()] = val.strip()
+            triggers = [_normalise(t) for t in meta.get("triggers", "").split(",")]
+            triggers = [t for t in triggers if t]
+            body = parts[2].strip()
+            if not triggers or not body:
+                raise ValueError("needs triggers and a body")
+            skills.append({
+                "name": meta.get("name") or os.path.splitext(fname)[0],
+                "triggers": triggers,
+                "priority": int(meta.get("priority", 0) or 0),
+                "body": body,
+            })
+        except Exception as e:
+            print(f"Skill Error ({fname}): {e}. Skipping.")
+    return skills
+
+SKILLS = load_skills() if CURRENT_CONFIG.get("skills_enabled", True) else []
+if SKILLS:
+    print(f"Loaded skills: {', '.join(s['name'] for s in SKILLS)}")
+
+def match_skill(text, skills=None):
+    """Return the highest-priority skill whose trigger phrase appears in the text, or None."""
+    skills = SKILLS if skills is None else skills
+    padded = f" {_normalise(text)} "
+    hits = [s for s in skills if any(f" {t} " in padded for t in s["triggers"])]
+    return max(hits, key=lambda s: s["priority"]) if hits else None
 TEXT_MODEL = CURRENT_CONFIG["text_model"]
 VISION_MODEL = CURRENT_CONFIG["vision_model"]
 
@@ -244,6 +300,9 @@ class BotGUI:
     # True once a breathing exercise has been done in the current conversation.
     # Reset when a new conversation starts (wake word) or memory is wiped.
     breathing_done = False
+    # The skill matched most recently in this conversation. It stays active for follow-ups
+    # ("yeah", "what if I panic?") until another skill matches or the conversation resets.
+    active_skill = None
     OVERLAY_WIDTH, OVERLAY_HEIGHT = 400, 300
 
     def __init__(self, master):
@@ -586,6 +645,7 @@ class BotGUI:
 
                     self.set_state(BotStates.LISTENING, "I'm listening!")
                     self.breathing_done = False  # fresh conversation
+                    self.active_skill = None
 
                     audio_file = None
                     if trigger_source == "PTT":
@@ -888,6 +948,7 @@ class BotGUI:
         if "forget everything" in text.lower() or "reset memory" in text.lower():
             self.session_memory = []
             self.breathing_done = False
+            self.active_skill = None
             self.permanent_memory = [{"role": "system", "content": SYSTEM_PROMPT}]
             self.save_chat_history()
             with self.tts_queue_lock:
@@ -917,7 +978,17 @@ class BotGUI:
             return
 
         model_to_use = VISION_MODEL if img_path else TEXT_MODEL
-        self.set_state(BotStates.THINKING, "Thinking...", cam_path=img_path)
+
+        thinking_msg = "Thinking..."
+        if not img_path:
+            skill = match_skill(text)
+            if skill:
+                if skill is not self.active_skill:
+                    print(f"Skill: {skill['name']}")
+                self.active_skill = skill
+            if self.active_skill:
+                thinking_msg = f"Skill: {self.active_skill['name']}"
+        self.set_state(BotStates.THINKING, thinking_msg, cam_path=img_path)
 
         messages = []
         if img_path:
@@ -934,6 +1005,10 @@ class BotGUI:
                     "The user has ALREADY done a breathing exercise in this conversation. Do NOT offer or suggest "
                     "another breathing or grounding exercise unless they explicitly ask. Help with their actual "
                     "worry using practical steps."}]
+            if self.active_skill:
+                # Injected per turn (never stored), so skill text never lands in memory.json
+                messages = messages + [{"role": "system", "content":
+                    f"ACTIVE SKILL: {self.active_skill['name']}\n{self.active_skill['body']}"}]
 
         self.thinking_sound_active.set()
         threading.Thread(target=self._run_thinking_sound_loop, daemon=True).start()
