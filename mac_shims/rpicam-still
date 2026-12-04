@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Stand-in for rpicam-still. Writes a placeholder JPEG to the path given by -o.
+Replace with a real image to test vision: put a photo at ./test_camera.jpg."""
+import os, sys
+from PIL import Image, ImageDraw
+
+args = sys.argv[1:]
+out, w, h = "current_image.jpg", 640, 480
+for i, a in enumerate(args):
+    if a in ("-o", "--output") and i + 1 < len(args): out = args[i + 1]
+    elif a == "--width" and i + 1 < len(args): w = int(args[i + 1])
+    elif a == "--height" and i + 1 < len(args): h = int(args[i + 1])
+
+src = os.path.join(os.getcwd(), "test_camera.jpg")
+if os.path.exists(src):
+    Image.open(src).convert("RGB").resize((w, h)).save(out, "JPEG")
+else:
+    img = Image.new("RGB", (w, h), (60, 120, 200))
+    ImageDraw.Draw(img).text((20, 20), "FAKE CAMERA (macOS test)", fill=(255, 255, 255))
+    img.save(out, "JPEG")
