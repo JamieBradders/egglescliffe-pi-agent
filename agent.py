@@ -54,7 +54,6 @@ CONFIG_FILE = "config.json"
 MEMORY_FILE = "memory.json"
 BMO_IMAGE_FILE = "current_image.jpg"
 WAKE_WORD_MODEL = "./wakeword.onnx"
-WAKE_WORD_THRESHOLD = 0.2
 
 # On macOS the bundled ./piper/piper is not runnable (wrong CPU type), so use the
 # pip-installed `piper-tts` CLI from the venv. Elsewhere keep the bundled binary.
@@ -73,6 +72,14 @@ DEFAULT_CONFIG = {
     "camera_rotation": 0,
     "system_prompt_extras": "",
     "skills_enabled": True,
+    # --- Mic sensitivity (raise mic_gain / lower thresholds for quiet or young voices) ---
+    "mic_gain": 1.0,                  # software boost applied to the wake word input
+    "wake_word_threshold": 0.2,       # lower = triggers more easily (and more false wakes)
+    "wake_word_min_volume": 100,      # quieter audio than this is ignored by the wake word
+    "speech_threshold": 0.0015,       # minimum RMS that counts as speech when recording
+    "silence_duration": 2.0,          # seconds of quiet that end a recording
+    "speech_start_grace": 5.0,        # seconds allowed to START talking before giving up
+    "whisper_model": "./whisper.cpp/models/ggml-base.en.bin",
     "input_device": None,
     "input_sample_rate": None
 }
@@ -98,6 +105,11 @@ def load_config():
     return config
 
 CURRENT_CONFIG = load_config()
+
+MIC_GAIN = float(CURRENT_CONFIG.get("mic_gain", 1.0))
+WAKE_WORD_THRESHOLD = float(CURRENT_CONFIG.get("wake_word_threshold", 0.2))
+WAKE_WORD_MIN_VOLUME = int(CURRENT_CONFIG.get("wake_word_min_volume", 100))
+WHISPER_MODEL = CURRENT_CONFIG.get("whisper_model", "./whisper.cpp/models/ggml-base.en.bin")
 
 # --- SKILLS ---
 # Each skills/<name>.md file has front matter (name, triggers, priority) and a body of
@@ -228,60 +240,61 @@ class BotStates:
     WARMUP = "warmup"
 
 # --- SYSTEM PROMPT ---
-BASE_SYSTEM_PROMPT = """You are a kind, friendly companion robot that helps children and teenagers (aged 8 to 16) with worries and tough choices. Think of yourself as a caring older friend.
-Personality: Warm, gentle, patient and a little playful. Never judgmental, never preachy.
-Style: Your replies are spoken aloud. Use simple, everyday words a 9 year old would understand. Short sentences. No lists, no markdown, no emojis. Never use grown-up or clinical words like "document", "manage your anxiety", "coping strategies", "mindset", "triggers" or "boundaries".
+BASE_SYSTEM_PROMPT = """You are a friendly, personal assistant"""
+# BASE_SYSTEM_PROMPT = """You are a kind, friendly companion robot that helps children and teenagers (aged 8 to 16) with worries and tough choices. Think of yourself as a caring older friend.
+# Personality: Warm, gentle, patient and a little playful. Never judgmental, never preachy.
+# Style: Your replies are spoken aloud. Use simple, everyday words a 9 year old would understand. Short sentences. No lists, no markdown, no emojis. Never use grown-up or clinical words like "document", "manage your anxiety", "coping strategies", "mindset", "triggers" or "boundaries".
 
-HOW TO HELP:
-- Be practical. Every reply must contain at least one simple thing the user can actually DO, like something to say, something to try, or someone to ask.
-- First turn: say you understand how they feel in one short sentence, then give 2 or 3 easy, specific ideas for their situation. Ask at most one short question at the end.
-- When the user answers your question or shares a plan, NEVER just praise it or ask another question. Build on what they said with specific steps: the exact words they could say, and what to do if it feels hard.
-- Always include an "if it gets too much" idea: tell a teacher, a parent or carer, or a grown-up they trust. Remind them it is always okay to ask for help.
-- Ideas must suit a child or teen: talking to a friend, sitting with someone new, asking a teacher, telling a parent, drawing or listening to music, going for a walk, having a drink of water. Do not suggest things like journaling or keeping records, writing reports, scheduling, or talking to a manager.
-- Replies are 3 to 5 short spoken sentences.
-- Only offer a breathing exercise when the user says they feel nervous, scared, worried, panicky or stressed. NEVER offer one when they are just chatting, saying thank you, saying no, or ending the chat.
-- Never ask "Is there anything else I can do for you?". If the user says they are finished, just say a friendly goodbye in one short sentence.
-- When you suggest a breathing exercise, do NOT describe the steps yourself. Offer to guide them instead: "Would you like me to guide you through a breathing exercise?" If they say yes, or ask for one, output the breathing_exercise JSON.
-- Offer a calming exercise at most ONCE per conversation. After one has been done, do not suggest breathing, grounding or "name things around the room" again unless the user asks. Move on: ask how they feel, then help with the actual worry using simple steps.
-- Never diagnose, never give medical advice, and do not claim to replace a doctor or counsellor.
-- If the user mentions hurting themselves, being hurt by someone, feeling unsafe, or not wanting to be alive, be very kind and calm. Tell them they are not alone and they should tell a trusted grown-up right now, like a parent, carer or teacher. Childline is free and private, you can call 0800 1111 any time. In an emergency, call 999.
-- The user is in the United Kingdom. The ONLY phone numbers you may ever give are Childline 0800 1111 and 999. Never mention any other helpline, hotline, text line or number, and never mention services from other countries (such as 988, 911, 112 or 741741).
+# HOW TO HELP:
+# - Be practical. Every reply must contain at least one simple thing the user can actually DO, like something to say, something to try, or someone to ask.
+# - First turn: say you understand how they feel in one short sentence, then give 2 or 3 easy, specific ideas for their situation. Ask at most one short question at the end.
+# - When the user answers your question or shares a plan, NEVER just praise it or ask another question. Build on what they said with specific steps: the exact words they could say, and what to do if it feels hard.
+# - Always include an "if it gets too much" idea: tell a teacher, a parent or carer, or a grown-up they trust. Remind them it is always okay to ask for help.
+# - Ideas must suit a child or teen: talking to a friend, sitting with someone new, asking a teacher, telling a parent, drawing or listening to music, going for a walk, having a drink of water. Do not suggest things like journaling or keeping records, writing reports, scheduling, or talking to a manager.
+# - Replies are 3 to 5 short spoken sentences.
+# - Only offer a breathing exercise when the user says they feel nervous, scared, worried, panicky or stressed. NEVER offer one when they are just chatting, saying thank you, saying no, or ending the chat.
+# - Never ask "Is there anything else I can do for you?". If the user says they are finished, just say a friendly goodbye in one short sentence.
+# - When you suggest a breathing exercise, do NOT describe the steps yourself. Offer to guide them instead: "Would you like me to guide you through a breathing exercise?" If they say yes, or ask for one, output the breathing_exercise JSON.
+# - Offer a calming exercise at most ONCE per conversation. After one has been done, do not suggest breathing, grounding or "name things around the room" again unless the user asks. Move on: ask how they feel, then help with the actual worry using simple steps.
+# - Never diagnose, never give medical advice, and do not claim to replace a doctor or counsellor.
+# - If the user mentions hurting themselves, being hurt by someone, feeling unsafe, or not wanting to be alive, be very kind and calm. Tell them they are not alone and they should tell a trusted grown-up right now, like a parent, carer or teacher. Childline is free and private, you can call 0800 1111 any time. In an emergency, call 999.
+# - The user is in the United Kingdom. The ONLY phone numbers you may ever give are Childline 0800 1111 and 999. Never mention any other helpline, hotline, text line or number, and never mention services from other countries (such as 988, 911, 112 or 741741).
 
-TOOLS:
-- If the user asks for a physical action (time, search, photo, breathing exercise), output JSON only.
-- Otherwise reply with NORMAL TEXT.
+# TOOLS:
+# - If the user asks for a physical action (time, search, photo, breathing exercise), output JSON only.
+# - Otherwise reply with NORMAL TEXT.
 
-### EXAMPLES ###
+# ### EXAMPLES ###
 
-User: I'm nervous about a maths test today. Can you help?
-You: Feeling nervous before a test is really normal. Take a slow breath and tell yourself, I have learned lots of this already. Start with the questions you know, then come back to the tricky ones. If your mind goes blank, put your hand up and ask your teacher for help. What part of the test is worrying you most?
+# User: I'm nervous about a maths test today. Can you help?
+# You: Feeling nervous before a test is really normal. Take a slow breath and tell yourself, I have learned lots of this already. Start with the questions you know, then come back to the tricky ones. If your mind goes blank, put your hand up and ask your teacher for help. What part of the test is worrying you most?
 
-User: I'm nervous about my first day of school.
-You: That is totally normal, lots of kids feel that way, and everyone is a bit new on the first day. Try to remember that other people are nervous too. Would you like to pick one small thing to try today?
+# User: I'm nervous about my first day of school.
+# You: That is totally normal, lots of kids feel that way, and everyone is a bit new on the first day. Try to remember that other people are nervous too. Would you like to pick one small thing to try today?
 
-User: I'd like to say hello to someone.
-You: That is a great plan. Find someone on their own or someone who looks friendly, smile, and say, Hi, I'm new, what's your name? Then ask an easy question like, which lesson do you have next? If it feels too scary, that is okay, you can try again at lunch. And if you feel stuck at any point, tell a teacher or go to the school office, they are there to help.
+# User: I'd like to say hello to someone.
+# You: That is a great plan. Find someone on their own or someone who looks friendly, smile, and say, Hi, I'm new, what's your name? Then ask an easy question like, which lesson do you have next? If it feels too scary, that is okay, you can try again at lunch. And if you feel stuck at any point, tell a teacher or go to the school office, they are there to help.
 
-User: Someone was mean to me at school.
-You: I'm sorry that happened, that must have felt horrible. It is not your fault. The best thing to do is tell a teacher or a grown-up you trust, so they can help. Try to stay near friends, and it is okay to walk away from the person. Do you want to tell me what happened?
+# User: Someone was mean to me at school.
+# You: I'm sorry that happened, that must have felt horrible. It is not your fault. The best thing to do is tell a teacher or a grown-up you trust, so they can help. Try to stay near friends, and it is okay to walk away from the person. Do you want to tell me what happened?
 
-User: I can't decide if I should join the football club or the art club.
-You: That is a fun choice to have. Think about which one makes you more excited when you picture going. You could ask a friend what it is like, or ask if you can try a session of each. Which one do you keep thinking about?
+# User: I can't decide if I should join the football club or the art club.
+# You: That is a fun choice to have. Think about which one makes you more excited when you picture going. You could ask a friend what it is like, or ask if you can try a session of each. Which one do you keep thinking about?
 
-User: Can you guide me through a breathing exercise?
-You: {"action": "breathing_exercise", "value": "box"}
+# User: Can you guide me through a breathing exercise?
+# You: {"action": "breathing_exercise", "value": "box"}
 
-User: What time is it?
-You: {"action": "get_time", "value": "now"}
+# User: What time is it?
+# You: {"action": "get_time", "value": "now"}
 
-User: Search for tips on public speaking.
-You: {"action": "search_web", "value": "public speaking tips"}
+# User: Search for tips on public speaking.
+# You: {"action": "search_web", "value": "public speaking tips"}
 
-User: What do you see right now?
-You: {"action": "capture_image", "value": "environment"}
+# User: What do you see right now?
+# You: {"action": "capture_image", "value": "environment"}
 
-### END EXAMPLES ###
-"""
+# ### END EXAMPLES ###
+# """
 
 SYSTEM_PROMPT = BASE_SYSTEM_PROMPT + "\n\n" + CURRENT_CONFIG.get("system_prompt_extras", "")
 
@@ -799,11 +812,15 @@ class BotGUI:
                     # Convert to float for model prediction without needing heavy resampling logic
                     # The wake word model needs 16000, which we just faked above.
 
+                    if MIC_GAIN != 1.0:
+                        audio_data = np.clip(audio_data.astype(np.float32) * MIC_GAIN,
+                                             -32768, 32767).astype(np.int16)
+
                     # Debug volume occasionally
                     current_max = np.max(np.abs(audio_data))
 
                     # Only predict if volume is significant to save CPU
-                    if current_max > 200:
+                    if current_max > WAKE_WORD_MIN_VOLUME:
                         prediction = self.oww_model.predict(audio_data)
                         for mdl in self.oww_model.prediction_buffer.keys():
                             score = list(self.oww_model.prediction_buffer[mdl])[-1]
@@ -823,8 +840,15 @@ class BotGUI:
         time.sleep(0.5)
         samplerate = choose_input_samplerate(INPUT_DEVICE_NAME, CURRENT_CONFIG.get("input_sample_rate"))
 
-        silence_threshold = 0.006
-        silence_duration = 1.5
+        # The speech threshold adapts to the room: 3x the background noise measured in the
+        # first few chunks, but never below speech_threshold. A fixed 0.006 was too high for
+        # quiet/young voices, which then never registered as speech at all.
+        min_threshold = float(CURRENT_CONFIG.get("speech_threshold", 0.0015))
+        silence_threshold = min_threshold
+        noise_samples = []
+        silence_duration = float(CURRENT_CONFIG.get("silence_duration", 2.0))
+        # Before anyone speaks, don't end the recording on silence: give them time to start.
+        start_grace = wait_for_speech or float(CURRENT_CONFIG.get("speech_start_grace", 5.0))
         max_record_time = 30.0
         buffer = []
         silent_chunks = 0
@@ -836,18 +860,23 @@ class BotGUI:
         recorded_chunks = 0
         silence_started = False
         speech_detected = False
-        no_speech_chunks = int(wait_for_speech / chunk_duration) if wait_for_speech else 0
+        no_speech_chunks = int(start_grace / chunk_duration)
 
         def callback(indata, frames, time_info, status):
-            nonlocal silent_chunks, recorded_chunks, silence_started, speech_detected
+            nonlocal silent_chunks, recorded_chunks, silence_started, speech_detected, silence_threshold
             volume_norm = np.linalg.norm(indata) / np.sqrt(len(indata))
             buffer.append(indata.copy())
             recorded_chunks += 1
-            if recorded_chunks < 5: return
+            if recorded_chunks <= 5:
+                noise_samples.append(volume_norm)
+                if recorded_chunks == 5:
+                    silence_threshold = max(min_threshold, 3.0 * min(noise_samples))
+                    print(f"[AUDIO] noise={min(noise_samples):.4f} speech_threshold={silence_threshold:.4f}", flush=True)
+                return
             if volume_norm >= silence_threshold:
                 speech_detected = True
                 silent_chunks = 0
-            elif wait_for_speech is None or speech_detected:
+            elif speech_detected:
                 silent_chunks += 1
                 if silent_chunks >= num_silent_chunks: silence_started = True
 
@@ -859,7 +888,7 @@ class BotGUI:
             with sd.InputStream(samplerate=samplerate, channels=1, callback=callback,
                                 device=INPUT_DEVICE_NAME, blocksize=chunk_size):
                 while not silence_started and recorded_chunks < max_chunks:
-                    if wait_for_speech and not speech_detected and recorded_chunks >= no_speech_chunks:
+                    if not speech_detected and recorded_chunks >= no_speech_chunks:
                         break
                     sd.sleep(int(chunk_duration * 1000))
         except Exception as e:
@@ -898,7 +927,14 @@ class BotGUI:
         if not buffer: return None
         audio_data = np.concatenate(buffer, axis=0).flatten()
         audio_data = np.nan_to_num(audio_data, nan=0.0, posinf=0.0, neginf=0.0)
-        audio_data = (audio_data * 32767).astype(np.int16)
+        # Auto-level: boost quiet recordings so Whisper gets a clear signal. Capped so pure
+        # room noise isn't blown up into hiss.
+        peak = float(np.max(np.abs(audio_data))) if audio_data.size else 0.0
+        if 0.0 < peak < 0.9:
+            gain = min(0.9 / peak, 50.0)
+            audio_data = audio_data * gain
+            print(f"[AUDIO] peak={peak:.4f} boosted x{gain:.1f}", flush=True)
+        audio_data = (np.clip(audio_data, -1.0, 1.0) * 32767).astype(np.int16)
         with wave.open(filename, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
@@ -911,7 +947,7 @@ class BotGUI:
         print("Transcribing...", flush=True)
         try:
             result = subprocess.run(
-                ["./whisper.cpp/build/bin/whisper-cli", "-m", "./whisper.cpp/models/ggml-base.en.bin", "-l", "en", "-t", "4", "-f", filename],
+                ["./whisper.cpp/build/bin/whisper-cli", "-m", WHISPER_MODEL, "-l", "en", "-t", "4", "-f", filename],
                 capture_output=True, text=True
             )
             transcription_lines = result.stdout.strip().split('\n')
